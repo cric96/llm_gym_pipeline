@@ -17,22 +17,47 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Dict, Any
  
 import pandas as pd
-from groq import Groq
 from tqdm import tqdm
+ 
+from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import PydanticOutputParser
+from pydantic import BaseModel, Field
  
 sys.path.append(str(Path(__file__).parent.parent))
 from config import (
-    DATA_PROCESSED, RESULTS_DIR, CONDIZIONE,
-    GROQ_MODEL, API_DELAY, MAX_RETRIES, TEMPERATURE, MAX_TOKENS,
+    DATA_PROCESSED, RESULTS_DIR, CONDIZIONE, PROVIDER,
+    GROQ_MODEL, GEMINI_MODEL, GEMINI_BASE_URL,
+    USE_BATCH, MAX_CONCURRENCY,
+    API_DELAY, MAX_RETRIES, TEMPERATURE, MAX_TOKENS,
     PRIORITY_ORDER, DISTANZA_CRITICA, SAMPLE_SIZE, RANDOM_SEED
 )
-
+ 
 from dotenv import load_dotenv
 load_dotenv()
-
+ 
+# =============================================================================
+# Schema di Output (Pydantic)
+# =============================================================================
+ 
+class ClassificationResult(BaseModel):
+    categoria: str = Field(
+        default="altro clinico/non specificato",
+        description="La macrocategoria clinica prevalente (stringa descrittiva)"
+    )
+    priorita_suggerita: str = Field(
+        default="ND",
+        description="La priorità raccomandata dal protocollo (U, B, D, P, PS, o ND)"
+    )
+    motivazione: str = Field(
+        default="",
+        description="Spiegazione sintetica in 1-2 frasi"
+    )
+ 
 # =============================================================================
 # Costanti cliniche
 # =============================================================================
@@ -120,212 +145,81 @@ Sinonimi e abbreviazioni:
 """.strip()
  
 # =============================================================================
-# Prompt builder — tre condizioni sperimentali
+# Prompt Templates — LangChain
 # =============================================================================
  
-def build_prompt_A(quesito: str) -> str:
-    """Condizione A: solo protocollo regionale."""
-    return f"""{PROTOCOLLO_TESTO}
+def get_chain(condizione: str):
+    """
+    Inizializza la chain di LangChain (Prompt + Modello + Parser).
+    """
+    if PROVIDER == "groq":
+        model = ChatGroq(
+            model=GROQ_MODEL,
+            temperature=TEMPERATURE,
+            max_retries=MAX_RETRIES,
+            max_tokens=MAX_TOKENS
+        )
+    elif PROVIDER == "gemini":
+        # Google AI Studio endpoint compatibile OpenAI
+        import os
+        api_key = os.getenv("GOOGLE_API_KEY")
+        model = ChatOpenAI(
+            model=GEMINI_MODEL,
+            openai_api_key=api_key,
+            openai_api_base=GEMINI_BASE_URL,
+            temperature=TEMPERATURE,
+            max_retries=MAX_RETRIES,
+            max_tokens=MAX_TOKENS
+        )
+    else:
+        raise ValueError(f"Provider '{PROVIDER}' non supportato.")
+    
+    parser = PydanticOutputParser(pydantic_object=ClassificationResult)
+    format_instructions = parser.get_format_instructions()
  
----
-Sei un assistente clinico esperto. Analizza il seguente quesito diagnostico scritto da un medico di base
-per una prescrizione di Prima Visita Ginecologica.
- 
-QUESITO: "{quesito}"
- 
-Basandoti esclusivamente sul protocollo sopra, rispondi con un oggetto JSON con questi campi:
-  "categoria": la macrocategoria clinica prevalente (stringa descrittiva)
-  "priorita_suggerita": la priorità raccomandata dal protocollo (U, B, D, P, PS, o ND)
-  "motivazione": spiegazione sintetica in 1-2 frasi
- 
-Rispondi SOLO con il JSON, senza testo aggiuntivo."""
- 
- 
-def build_prompt_B(quesito: str) -> str:
-    """Condizione B: protocollo + regole foglio Excel."""
-    return f"""{PROTOCOLLO_TESTO}
- 
----
-{REGOLE_EXCEL}
- 
----
-Sei un assistente clinico esperto. Analizza il seguente quesito diagnostico scritto da un medico di base
-per una prescrizione di Prima Visita Ginecologica.
- 
-QUESITO: "{quesito}"
- 
-Rispondi con un oggetto JSON con questi campi:
-  "categoria": la macrocategoria clinica prevalente
-  "priorita_suggerita": una tra U, B, D, P, PS, ND
-  "motivazione": spiegazione sintetica in 1-2 frasi
- 
-Rispondi SOLO con il JSON, senza testo aggiuntivo."""
- 
- 
-def build_prompt_C(quesito: str) -> str:
-    """Condizione C: protocollo + regole foglio Excel + esempi few-shot."""
-    esempi = """
+    if condizione == "A":
+        system_template = f"{PROTOCOLLO_TESTO}\n\n" \
+                         "Sei un assistente clinico. Analizza il quesito.\n" \
+                         "Basandoti sul protocollo, genera un JSON completo.\n" \
+                         "IMPORTANTE: Non troncare la risposta e chiudi sempre il JSON.\n\n" \
+                         "{format_instructions}"
+    elif condizione == "B":
+        system_template = f"{PROTOCOLLO_TESTO}\n\n---\n{REGOLE_EXCEL}\n\n" \
+                         "Sei un assistente clinico. Analizza il quesito.\n" \
+                         "Usa le regole fornite. Genera un JSON completo.\n" \
+                         "IMPORTANTE: Non troncare la risposta e chiudi sempre il JSON.\n\n" \
+                         "{format_instructions}"
+    else:  # Condizione C
+        esempi = """
         ESEMPI:
- 
         Quesito: "perdite ematiche in menopausa"
-        {"categoria": "sanguinamento uterino anomalo", "priorita_suggerita": "B", "motivazione": "Perdite ematiche atipiche in menopausa rientrano nella priorità B per il rischio di patologia endometriale."}
+        {{"categoria": "sanguinamento uterino anomalo", "priorita_suggerita": "B", "motivazione": "Perdite ematiche atipiche in menopausa rientrano nella priorità B per il rischio di patologia endometriale."}}
  
         Quesito: "cisti ovarica dx 4 cm"
-        {"categoria": "patologia annessiale", "priorita_suggerita": "D", "motivazione": "Cisti ovarica ≥ 3 cm richiede visita differibile entro 30 giorni secondo il protocollo."}
+        {{"categoria": "patologia annessiale", "priorita_suggerita": "D", "motivazione": "Cisti ovarica ≥ 3 cm richiede visita differibile entro 30 giorni secondo il protocollo."}}
  
         Quesito: "controllo ginecologico"
-        {"categoria": "controllo/follow up", "priorita_suggerita": "ND", "motivazione": "Controllo generico in donna asintomatica non è indicazione alla visita SSN secondo il protocollo."}
+        {{"categoria": "controllo/follow up", "priorita_suggerita": "ND", "motivazione": "Controllo generico in donna asintomatica non è indicazione alla visita SSN secondo il protocollo."}}
  
         Quesito: "dolore pelvico e irregolarità mestruale"
-        {"categoria": "fattori multipli", "priorita_suggerita": "D", "motivazione": "Presenza di due condizioni (dolore pelvico cronico e irregolarità mestruale), entrambe con priorità D."}
+        {{"categoria": "fattori multipli", "priorita_suggerita": "D", "motivazione": "Presenza di due condizioni (dolore pelvico cronico e irregolarità mestruale), entrambe con priorità D."}}
  
         Quesito: ""
-        {"categoria": "quesito assente", "priorita_suggerita": "ND", "motivazione": "Nessun quesito diagnostico fornito."}
+        {{"categoria": "quesito assente", "priorita_suggerita": "ND", "motivazione": "Nessun quesito diagnostico fornito."}}
         """.strip()
+        
+        system_template = f"{PROTOCOLLO_TESTO}\n\n---\n{REGOLE_EXCEL}\n\n---\n{esempi}\n\n" \
+                         "Sei un assistente clinico esperto. Il tuo compito è analizzare il quesito diagnostico fornito.\n" \
+                         "Usa rigorosamente il protocollo, le regole e gli esempi sopra per determinare categoria e priorità.\n" \
+                         "Genera un JSON completo seguendo queste istruzioni:\n\n" \
+                         "{format_instructions}"
  
-    return f"""{PROTOCOLLO_TESTO}
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", system_template),
+        ("human", "Analizza questo quesito: \"{quesito}\"")
+    ]).partial(format_instructions=format_instructions)
  
-            ---
-            {REGOLE_EXCEL}
- 
-            ---
-            {esempi}
- 
-            ---
-            Sei un assistente clinico esperto. Analizza il seguente quesito diagnostico scritto da un medico di base
-            per una prescrizione di Prima Visita Ginecologica.
- 
-            QUESITO: "{quesito}"
- 
-            Rispondi con un oggetto JSON con questi campi:
-                "categoria": la macrocategoria clinica prevalente
-                "priorita_suggerita": una tra U, B, D, P, PS, ND
-                "motivazione": spiegazione sintetica in 1-2 frasi
- 
-            Rispondi SOLO con il JSON, senza testo aggiuntivo."""
- 
-PROMPT_BUILDERS = {
-    "A": build_prompt_A,
-    "B": build_prompt_B,
-    "C": build_prompt_C,
-}
- 
-# =============================================================================
-# Parsing output LLM
-# =============================================================================
- 
-def estrai_json(testo: str) -> Optional[dict]:
-    """
-    Estrae il primo oggetto JSON valido dalla risposta del modello.
-    """
-    if not testo:
-        return None
- 
-    # Prova 1: risposta già JSON pulito
-    try:
-        return json.loads(testo.strip())
-    except json.JSONDecodeError:
-        pass
- 
-    # Prova 2: cerca blocco ```json ... ```
-    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", testo, re.DOTALL)
-    if match:
-        try:
-            return json.loads(match.group(1))
-        except json.JSONDecodeError:
-            pass
- 
-    # Prova 3: cerca il primo { ... } nel testo
-    match = re.search(r"\{[^{}]*\}", testo, re.DOTALL)
-    if match:
-        try:
-            return json.loads(match.group(0))
-        except json.JSONDecodeError:
-            pass
- 
-    return None
- 
- 
-def valida_output(parsed: dict) -> dict:
-    """Valida e normalizza i campi del JSON estratto."""
-    # Priorità: normalizza in maiuscolo e verifica
-    priorita = str(parsed.get("priorita_suggerita", "ND")).strip().upper()
-    if priorita not in PRIORITA_VALIDE:
-        # cerca la lettera valida nel testo
-        for p in ["PS", "U", "B", "D", "P"]:
-            if p in priorita:
-                priorita = p
-                break
-        else:
-            priorita = "ND"
-    
-    categoria = str(parsed.get("categoria", "altro clinico/non specificato")).strip()
-    motivazione = str(parsed.get("motivazione", "")).strip()
- 
-    return {
-        "categoria_llm": categoria,
-        "priorita_suggerita": priorita,
-        "motivazione": motivazione,
-        "parse_ok": True,
-    }
- 
- 
-def fallback_output(motivo: str = "") -> dict:
-    """Output di fallback per righe che non si riescono a classificare."""
-    return {
-        "categoria_llm": "altro clinico/non specificato",
-        "priorita_suggerita": "ND",
-        "motivazione": f"[ERRORE PARSING] {motivo}",
-        "parse_ok": False,
-    }
- 
-# =============================================================================
-# Client Groq
-# =============================================================================
- 
-def chiama_groq(client: Groq, prompt: str) -> Optional[str]:
-    """Singola chiamata all'API Groq. Restituisce il testo della risposta o None."""
-    try:
-        response = client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=TEMPERATURE,
-            max_tokens=MAX_TOKENS,
-        )
-        return response.choices[0].message.content
-    except Exception as e:
-        print(f"  Errore chiamata Groq: {e}")
-        return None
- 
- 
-def classifica_quesito(client: Groq, quesito: str, condizione: str) -> dict:
-    """
-    Classifica un singolo quesito diagnostico.
-    Gestisce retry automatico e fallback.
-    """
-    build_prompt = PROMPT_BUILDERS[condizione]
-    prompt = build_prompt(quesito)
- 
-    for tentativo in range(1, MAX_RETRIES + 1):
-        raw = chiama_groq(client, prompt)
- 
-        if raw is None:
-            print(f"  Tentativo {tentativo}/{MAX_RETRIES}: risposta nulla")
-            time.sleep(API_DELAY * 2)
-            continue
- 
-        parsed = estrai_json(raw)
- 
-        if parsed is None:
-            print(f"  Tentativo {tentativo}/{MAX_RETRIES}: JSON non trovato")
-            time.sleep(API_DELAY)
-            continue
- 
-        return valida_output(parsed)
- 
-    # Tutti i tentativi falliti
-    print(f"  FALLBACK dopo {MAX_RETRIES} tentativi per quesito: '{quesito[:60]}'")
-    return fallback_output("Max retry raggiunto")
+    return prompt | model | parser
  
 # =============================================================================
 # Calcolo distanza priorità e match
@@ -364,6 +258,42 @@ def classifica_match(distanza: Optional[int]) -> str:
     return "errore"
  
 # =============================================================================
+# Helper per classificazione
+# =============================================================================
+
+def q_clean_is_valid(quesito: str) -> bool:
+    return bool(quesito and len(quesito.strip()) > 0)
+
+def empty_quesito_res() -> dict:
+    return {
+        "categoria_llm": "quesito assente",
+        "priorita_suggerita": "ND",
+        "motivazione": "Quesito vuoto.",
+        "parse_ok": True,
+    }
+
+def error_res(msg: str) -> dict:
+    return {
+        "categoria_llm": "errore clinico",
+        "priorita_suggerita": "ND",
+        "motivazione": msg,
+        "parse_ok": False,
+    }
+
+def process_single_quesito(chain, quesito: str, idx: int) -> dict:
+    try:
+        response: ClassificationResult = chain.invoke({"quesito": quesito})
+        return {
+            "categoria_llm": response.categoria,
+            "priorita_suggerita": response.priorita_suggerita.upper(),
+            "motivazione": response.motivazione,
+            "parse_ok": True,
+        }
+    except Exception as e:
+        print(f"\n  Errore alla riga {idx}: {e}")
+        return error_res(f"Errore durante la classificazione: {str(e)}")
+
+# =============================================================================
 # Pipeline principale
 # =============================================================================
  
@@ -373,8 +303,9 @@ def run_classification() -> pd.DataFrame:
     Salva il CSV dei risultati e restituisce il DataFrame.
     """
     print("=" * 60)
-    print(f"CLASSIFICAZIONE LLM — Condizione {CONDIZIONE}")
-    print(f"Modello: {GROQ_MODEL}")
+    print(f"CLASSIFICAZIONE LLM (LangChain) — Condizione {CONDIZIONE}")
+    print(f"Provider: {PROVIDER}")
+    print(f"Modello: {GROQ_MODEL if PROVIDER == 'groq' else GEMINI_MODEL}")
     print("=" * 60)
  
     # 1. Lettura dataset preprocessato
@@ -391,32 +322,64 @@ def run_classification() -> pd.DataFrame:
         df = df.sample(n=min(SAMPLE_SIZE, len(df)), random_state=RANDOM_SEED).reset_index(drop=True)
         print(f"      Campione: {len(df)} righe (seed={RANDOM_SEED})")
  
-    # 3. Inizializza client Groq
-    print(f"\n[2/4] Inizializzazione client Groq...")
-    client = Groq()  # legge GROQ_API_KEY dall'ambiente
+    # 3. Inizializza Chain LangChain
+    print(f"\n[2/4] Inizializzazione Chain LangChain ({PROVIDER.capitalize()})...")
+    chain = get_chain(CONDIZIONE)
     print(f"      OK")
  
     # 4. Loop classificazione
-    print(f"\n[3/4] Classificazione in corso...")
+    print(f"\n[3/4] Classificazione in corso (Batch: {USE_BATCH})...")
     risultati = []
  
-    for idx, row in tqdm(df.iterrows(), total=len(df), desc=f"Condizione {CONDIZIONE}"):
-        quesito = str(row.get("q_clean", "")).strip()
- 
-        # Quesiti vuoti: skip LLM, assegna direttamente
-        if not quesito:
-            res = {
-                "categoria_llm": "quesito assente",
-                "priorita_suggerita": "ND",
-                "motivazione": "Quesito vuoto.",
-                "parse_ok": True,
-            }
-        else:
-            res = classifica_quesito(client, quesito, CONDIZIONE)
-            time.sleep(API_DELAY)
- 
-        risultati.append(res)
- 
+    if not USE_BATCH:
+        # Modalità sequenziale (classica)
+        for idx, row in tqdm(df.iterrows(), total=len(df), desc=f"Condizione {CONDIZIONE}"):
+            quesito = str(row.get("q_clean", "")).strip()
+            if not q_clean_is_valid(quesito):
+                res = empty_quesito_res()
+            else:
+                res = process_single_quesito(chain, quesito, idx)
+                time.sleep(API_DELAY)
+            risultati.append(res)
+    else:
+        # Modalità Batch (parallela via LangChain)
+        quesiti_validi = []
+        indices_validi = []
+        
+        # Prepariamo i dati separando i validi dai vuoti
+        for idx, row in df.iterrows():
+            quesito = str(row.get("q_clean", "")).strip()
+            if not q_clean_is_valid(quesito):
+                risultati.append((idx, empty_quesito_res()))
+            else:
+                quesiti_validi.append({"quesito": quesito})
+                indices_validi.append(idx)
+        
+        if quesiti_validi:
+            print(f"      Esecuzione batch di {len(quesiti_validi)} quesiti (concurrency={MAX_CONCURRENCY})...")
+            # return_exceptions=True permette di gestire gli errori per singolo item
+            batch_res = chain.batch(
+                quesiti_validi, 
+                config={"max_concurrency": MAX_CONCURRENCY},
+                return_exceptions=True
+            )
+            
+            for idx, response in zip(indices_validi, batch_res):
+                if isinstance(response, Exception):
+                    print(f"      Errore riga {idx}: {response}")
+                    risultati.append((idx, error_res(f"Errore Parsing/LLM: {str(response)}")))
+                else:
+                    risultati.append((idx, {
+                        "categoria_llm": response.categoria,
+                        "priorita_suggerita": response.priorita_suggerita.upper(),
+                        "motivazione": response.motivazione,
+                        "parse_ok": True,
+                    }))
+        
+        # Riordiniamo i risultati per indice originale
+        risultati.sort(key=lambda x: x[0])
+        risultati = [r[1] for r in risultati]
+
     # 5. Costruisci DataFrame risultati
     df_res = pd.concat(
         [df.reset_index(drop=True), pd.DataFrame(risultati).reset_index(drop=True)],
@@ -431,8 +394,9 @@ def run_classification() -> pd.DataFrame:
     df_res["match_label"] = df_res["distanza"].apply(classifica_match)
  
     # 7. Salvataggio
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = RESULTS_DIR / f"condizione_{CONDIZIONE}" / f"classificazioni_{CONDIZIONE}.csv"
+    output_dir = RESULTS_DIR / f"condizione_{CONDIZIONE}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / f"classificazioni_{CONDIZIONE}.csv"
     df_res.to_csv(output_path, index=False, encoding="utf-8")
     print(f"\n✓ Risultati salvati in: {output_path}")
  

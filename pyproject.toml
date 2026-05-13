@@ -1,0 +1,18 @@
+[project]
+name = "llm-gyn-pipeline"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "groq>=0.30.0,<1.0.0",
+    "langchain>=1.3.0",
+    "langchain-groq==1.1.2",
+    "langchain-openai>=1.2.1",
+    "matplotlib>=3.10.9",
+    "openpyxl>=3.1.5",
+    "pandas>=3.0.3",
+    "pydantic>=2.13.4",
+    "python-dotenv>=1.2.2",
+    "requests>=2.34.0",
+    "seaborn>=0.13.2",
+    "tqdm>=4.67.3",
+]

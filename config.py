@@ -23,18 +23,22 @@ DOCS_DIR       = BASE_DIR / "docs"
 # Condizione A: solo protocollo, nessun prompt strutturato
 # Condizione B: protocollo + regole foglio Excel
 # Condizione C: prompt completo ottimizzato
-CONDIZIONE = "A"
+CONDIZIONE = "C"
 
 # -----------------------------------------------------------------------------
 # Modello LLM
 # -----------------------------------------------------------------------------
-# Opzioni supportate: "groq", "ollama"
-PROVIDER = "groq"
+# Opzioni supportate: "groq", "gemini", "ollama"
+PROVIDER = "gemini"
 
 # Modelli Groq:
 #   "llama-3.3-70b-versatile"   ← consigliato per i primi test
 #   "llama-3.1-8b-instant"      ← più veloce, meno accurato
 GROQ_MODEL = "llama-3.3-70b-versatile"
+
+# Modelli Gemini (Google AI Studio): gemini-3-flash-preview or gemini-3.1-flash-lite
+GEMINI_MODEL    = "gemini-3-flash-preview"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 # Modelli Ollama (da scaricare localmente):
 #   "llama3.2:3b"
@@ -49,7 +53,7 @@ OLLAMA_BASE_URL = "http://localhost:11434"
 # -----------------------------------------------------------------------------
 # None = usa tutto il dataset (6068 righe)
 # Numero intero = campione utilizzato per test
-SAMPLE_SIZE = 20
+SAMPLE_SIZE = 1000
 
 # Seed per riproducibilità del campione
 RANDOM_SEED = 11
@@ -57,11 +61,12 @@ RANDOM_SEED = 11
 # -----------------------------------------------------------------------------
 # Parametri API
 # -----------------------------------------------------------------------------
-BATCH_SIZE   = 1    # numero prescrizioni per chiamata
-API_DELAY    = 0.5  # secondi tra una chiamata e l'altra
-MAX_RETRIES  = 3    # tentativi in caso di errore
-TEMPERATURE  = 0.0  # 0 = deterministico
-MAX_TOKENS   = 512  # massimo token nella risposta
+USE_BATCH       = True # Se True, usa chain.batch per richieste parallele
+MAX_CONCURRENCY = 500     # Numero massimo di richieste parallele in batch mode
+API_DELAY       = 0.5   # secondi tra una chiamata e l'altra (solo se USE_BATCH=False)
+MAX_RETRIES     = 3     # tentativi in caso di errore
+TEMPERATURE     = 0.0   # 0 = deterministico
+MAX_TOKENS   = 10000 # aumentato per evitare troncamenti
 
 # -----------------------------------------------------------------------------
 # Scala di distanza tra priorità
